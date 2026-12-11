@@ -19,8 +19,10 @@ no demonstrated recovery path ([RECOVERY.md](RECOVERY.md)).
   ([COLOUR_MODES.md](COLOUR_MODES.md)).
 - The KF's six extra looks (satobi, harubeni, katen, kyushu, fuyuno, gold) are plain 18-byte matrices.
 - Multi-axis colour (MC) block: layout, commit function, on/off switch.
-- Boot ROM: read (64 KiB, truncated) and disassembled. There is no resident NAND loader: the ROM decodes
-  the firmware stream itself.
+- Boot ROM: whole 128 KiB read and disassembled. There is no resident software loader and no software
+  decompressor: the updater writes the compressed stream to NAND verbatim, and at boot the ROM drives the
+  NAND controller to decode it in hardware and jumps to the flat entry 0x40300000. No hash or signature
+  anywhere in the path.
 
 ### Still open
 - Any change on the real camera (first target: a colour patch applied at boot through the zero-flash loader).
@@ -29,6 +31,8 @@ no demonstrated recovery path ([RECOVERY.md](RECOVERY.md)).
 - Tone curve: mapping preset names to the generator's two slider parameters is incomplete.
 - Monochrome does not fit the matrix model.
 - New menu entries: a new look can so far only replace an existing preset.
-- Boot ROM tail past `0x12010000`, the boot-mode strap, and any check before the ROM jumps into the stream.
+- The boot-mode strap (bits of `[0xd0000000]`); and whether the hardware NAND decoder tolerates a repack
+  whose block shaping differs from Ricoh's (not testable offline). The ROM tail and the question of any
+  check before the jump are now resolved (none).
 - Whether the camera's own LZ decoder accepts `kpfw.py` output (it fails the factory envelope; do not
   flash it).

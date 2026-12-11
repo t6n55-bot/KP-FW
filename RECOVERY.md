@@ -16,8 +16,11 @@ boot path with no signature check, but that path needs a boot-mode strap that ha
 - `C:\FWBYPASS` only suppresses factory flashing; it bypasses no check.
 - The running firmware does not re-check itself at boot.
 - RX113 supervisor: a failed handshake with the main SoC is tolerated, not acted on.
-- **No resident NAND loader exists.** Block 0 holds a `FUJITSU!` header and two lookup tables; the boot ROM
-  decodes the stream itself. The old "block-1 conflict" is moot.
+- **No resident software loader and no software decompressor exist.** Block 0 holds a `FUJITSU!` header and
+  two lookup tables; the boot ROM drives the **NAND controller to decode the compressed stream in hardware**
+  (mode-3 read of 128 blocks into DRAM 0x40000000, per-page ECC), then jumps to the flat entry 0x40300000.
+  The whole 128 KiB ROM contains no LZ loop and no hash/signature. The old "block-1
+  conflict" is moot.
 - Boot ROM read from a camera without flashing (64 KiB at `0xffff0000`) and disassembled. Boot-mode dispatch, SD boot
    (mode 4), link download and an I2C-slave monitor are understood statically.
 - The camera's debug and script modes can be entered and used without flashing.
@@ -25,8 +28,9 @@ boot path with no signature check, but that path needs a boot-mode strap that ha
 ### Still open
 - **The ROM tail**: read on the camera (64 KiB from `0x12010000`; the whole ROM is 128 KiB of which about 96 KiB is used). It holds no
   signature or hash check: the helper every final jump goes through is a data-cache clean/invalidate, and there is no software
-  decompressor in the ROM. Still open: how the NAND stream is decoded (hardware path?) and who sets the link-download gate byte
-  (nothing in the ROM does).
+  decompressor in the ROM. **Resolved:** the NAND stream is decoded by the **NAND controller in hardware** during the
+  mode-3 read (`FUN_120037d0(0x40000000, 0x80, 3)`), not by software; the decoder itself is not a routine we can read or emulate.
+  Still open: who sets the link-download gate byte `0x010000bc` (nothing in the ROM does).
 - Which board strap or pad drives `[0xd0000000]` bits 0-2 (boot mode) and bit 12 (I2C monitor).
 - Whether the camera's LZ decoder accepts a stream that decompresses correctly but is shaped differently
   from Ricoh's own (`kpfw.py` output fails the factory envelope).
@@ -49,8 +53,8 @@ or on a camera, *inference* = follows from observations, *reported* = another pr
 power switch → RX113 supervisor (sub image, 0xFFFE0000) powers the main SoC, handshakes on PE.6/PE.7, P9.0/P9.1
              → boot ROM (linked at 0x12000000, readable at 0xffff0000), reads [0xd0000000]
                  bit 0x1000 → I2C-slave monitor (0x12002a18)
-                 &7 = 0..3  → NAND: block 0 "FUJITSU!" header + LUTs → ROM decodes the stream (blocks 1..128)
-                              into DRAM 0x40000000 → jump to DspCore entry 0x40300000
+                 &7 = 0..3  → NAND: block 0 "FUJITSU!" header + LUTs → NAND controller decodes the stream
+                              (blocks 1..128, hardware mode-3 read) into DRAM 0x40000000 → jump to DspCore entry 0x40300000
                                (bad block 0 → I2C monitor)
                  &7 = 4     → SD: DATAnnnn.BIN or SDRAM.PAR + SD.DAT → load → jump
                                (no card/file → wait for the 0x38010000 link → else NAND as above)
@@ -202,7 +206,8 @@ viable as well.
 
 ## 8. Other open questions
 - Who reads header `0x1f0` (compressed sub length)?
-- Is the camera's LZ decoder stricter than pfwtool's block rules?
+- Is the camera's LZ decoder stricter than pfwtool's block rules? (The decoder is the NAND controller
+  in hardware — not exercisable offline; keep repacks patch-in-place with stock block boundaries/sizes.)
 - Why did `SYS_md 0x01000000 -s 0x80000` stall although the MMU maps it with full access?
 - Why does the debug menu's MEMORY DUMP write only zeros?
 - What does "adjust data backup file is used", logged at every boot, mean?
