@@ -1,14 +1,15 @@
 # KP FW: colour modes
 
-## Current status (2026-12-10)
+## Current status (2026-12-11)
 
 A Custom Image preset is a **3x3 colour matrix** plus a **tone curve**. Both are now located in the
 firmware. Swapping a preset's matrix for another one (KF "katen") works in the emulator with an error of
 at most 1 per coefficient. Overriding the tone curve with a film curve (Portra 400) reaches the hardware
 gamma LUT in the emulator. A third stage, the multi-axis colour block (12 hue sectors, each with its own
-3x3 matrix), exists in hardware and can be switched on by RAM pokes in the emulator. Its visible effect
-is not shown yet. **Nothing has run on a real camera.** All results so far are from the pentax-rom
-QEMU emulator.
+3x3 matrix), exists in hardware. RAM pokes of its hue boundaries, zone map and tail switched it on in a
+still **on a real KP**: hues outside the chosen window went to a half-gain grey sector, the window kept
+its colour. The sector matrices and the hue-zone scale are decoded, and a Sigma film's hue table now changes a
+real JPEG when written into the sets and the sector table. The matrix and curve results are from the pentax-rom QEMU emulator.
 
 ### Solved
 - What a preset is in hardware: CC matrix + 4 gamma LUTs. Everything else in B2Y is the same for every
@@ -19,12 +20,14 @@ QEMU emulator.
   they come from the Custom Image sliders.
 - The curve can be replaced after generation and reaches the hardware LUT.
 - The KF's six extra looks are plain matrices that fit the same list.
-- MC hue block: layout, commit function `FUN_4032f160`, and the on/off switch (the tail words).
+- MC hue block: layout, commit function `FUN_4032f160`, the per-shot fill from static parameter sets,
+  where the 12 sector matrices come from (ROM table `0x40B9D358`, replaceable by RAM poke), and the
+  hue-zone rule with its boundary scale (Q11 L1 ratio per quadrant, X = 2048 / (1 + tan θ)).
 
 ### Still open
-- A real-camera test of any of the above (first: one RAM-poke colour change through the zero-flash loader).
-- The visible effect of the MC block. The emulator treats MC as identity, so this needs an MC model in
-  QEMU or the camera.
+- A real-camera test of the matrix and curve changes.
+- MC: own sector matrices on the camera; the hue shift between the MC input and the output JPEG; C/D
+  boundaries. The emulator treats MC as identity, so visible checks need the camera.
 - How MC behaves during the still's two B2Y passes: stock programs MC with fixed values for stills.
 - The 3D LUT on the YCbCr output before JPEG encode: plan only.
 - Mapping preset names to the curve parameters (+4, +8). How Monochrome (`P[0x44] == 6`, a separate
@@ -192,7 +195,7 @@ character would go.
 | +0x420 | MCB1AB..MCB4CD | hue sector boundaries |
 | +0x440 | MCID1-4 | 20 sector ids |
 | +0x460 + s·0x40 | MCK<s> / MCL<s> | sector s (A..L): 3x3 matrix, Q10 (0x400 = 1.0), plus limits |
-| +0x750..+0x768 | MCYCB* tail | **the on/off switch** (see below) |
+| +0x750..+0x768 | MCYCB* tail | part of the switch (see below) |
 
 Sigma's model (dp2m-emu `isp.rs`) picks a hue sector from Cb/Cr by quadrant and an L1 ratio against MCB,
 gets its id from MCID, then applies that sector's 3x3 RGB matrix.
@@ -209,15 +212,17 @@ All 12 presets have the same values: MCB = 0, MCID = 0, sectors B..L identity, s
 `0x20 / 0x150000 / 0x3E / 0x20001 / 7 / 0x05000280`. **Stock firmware does not use a hue table.** The ROM
 has one default MC struct at `0x40B9D34C`.
 
-### The switch (13h: observation, emulator)
+### Extract Colour live view (observation, emulator)
 Live view with Digital Filter **Extract Colour** uses the block through the same commit:
 MCB1AB = 0x131, MCB2AB = 0x05730800, MCID1-4 = 0x12121, sector B = greyscale rows (308, 600, 116),
 sector C identity, and **tail 0x750 = 0, 0x758 = 0, 0x75C = 0x400, 0x760 = 0, 0x764 = 0, 0x768 = 0**.
-The stock tail bypasses MC; the filter tail applies it fully. CCCTL (`0x20060080`) stays 1 either way, so
+The filter tail differs from the stock one, but on the camera the tail alone changed nothing: with
+stock MCB = MCID = 0 no hue falls into a sector. **MCB + MCID + the filter tail together** switch the
+block on in a still (written into both static parameter sets, see below). CCCTL (`0x20060080`) stays 1 either way, so
 it is not the switch (this corrects 13g). The filter data is in `MovieDigitalFilterParamServer`: six groups
 of 8 Q10 extraction matrices at `0x40B4D2A8`, per-mode RAM records at `0x41056148` (6 x 0x84) and `0x41056460`.
 
-### Tail switch by RAM poke (emulator)
+### Tail table by RAM poke (emulator)
 The tail comes from a 4-word table at MC+0x330, stock **`0x410569F8`** = [0x20, `0x40B9D628` → (0, 21, 62),
 `0x40B9D634` → (1, 2, 7), `0x40B9D640` → (640, 1280)]. The three arrays are shared with other objects. The
 table itself is used only by the live MC object, so the narrow variant writes only the table:
@@ -231,11 +236,74 @@ No aborts. The old and new pointers differ only in the low byte, so even a torn 
 points into read-only data. `tools/emu/mcregs.py` extracts and diffs the MC state per shot from an
 emulator run.
 
+### Where the sector matrices come from (observation, static + emulator)
+The MC object is refilled on every shot by `0x4032ef30` from a static parameter set S (set 1
+`0x41056928`, set 2 `0x41056998`, built at boot by `0x40a56f14`): MCB from S+4, MCID from S+0x44, the
+tail table pointer S+0x60, and
+
+- **sectors** obj+0x60 (12 x 3x3 int32, Q10, row-major RGB) = 0x1B0 bytes from `[[S+0x58] + 0x10]`,
+- **limits** obj+0x210 (12 x 6 int32) = 0x120 bytes from `[[S+0x5C] + 0x10]`.
+
+Both sets point at the same 8-entry arrays `0x41008D54` / `0x41008D74`; every entry points at ROM
+**`0x40B9D358`** (sector A + 11 identity) and `0x40B9D508` (limits, all 0). The fill always uses entry 4
+(slots `0x41008D64` / `0x41008D84`). `0x40B9D358` is not referenced anywhere else. The Extract Colour
+branch of the same function takes sectors 1 and 2 and MCB from the filter object instead.
+
+Sector A is `0.5 x (0.747 I + 0.253 Y)` with Y = (0.299, 0.587, 0.114) per row: half gain, saturation
+0.75. So a sector is an ordinary RGB matrix: saturation, hue rotation and brightness are all 3x3 forms.
+
+Own matrices: write the words into `0x40B9D358` (or point slot `0x41008D64` at an own 0x1B0-byte table).
+In the emulator, poked sectors 0, 1 and 11 appeared unchanged in the object on the next still, and the
+stock words came back after the restore. Note: a card-driven agent script (`AGENT.IN`) holds at most
+2 KB, so write only the sectors that change.
+
+### Hue zones and the boundary scale (observation, static)
+How a pixel picks its sector (the Sigma model, `hue_sector_12` in dp2m-emu, checked against the KP's
+Extract Colour tables):
+
+- Cb = −43R − 85G + 128B, Cr = 128R − 107G − 21B (the MCYC values). Hue angle φ = atan2(Cr, Cb):
+  0° = +Cb (blue), 90° = +Cr (red/magenta), 180° = −Cb (yellow), 270° = −Cr (green/cyan). Primaries:
+  red 108.6°, yellow 170.7°, green 231.5°, cyan 288.6°, blue 350.7°, magenta 51.5°.
+- Quadrant q = which 90° quarter φ falls in. Within it, ratio = |component of the quadrant's start axis| /
+  (|Cb| + |Cr|), in Q11 (2048 = 1.0).
+- Four boundaries per quadrant, A ≥ B ≥ C ≥ D (MCB words 4q..4q+3, registers MCBqAB / MCBqCD): bin 0 if
+  ratio ≥ A, 1 if ≥ B, 2 if ≥ C, 3 if ≥ D, else 4. Zone = 5q + bin (20 zones); MCID[zone] = sector (A..L).
+- **Scale:** a boundary X sits at θ = atan(2048/X − 1) past the quadrant start, i.e. X = 2048 / (1 + tan θ).
+  2048 = 0°, 1298 = 30°, 1025 = 45°, 750 = 60°, 305 = 80°, 0 = 90°. It is not a linear 0–4095 = 360° scale.
+
+Evidence: the ROM has 30 Extract Colour boundary records at `0x40B4CD08` (8 words each: A and B per
+quadrant; C = D = 0), 6 colours × 5 levels, with MCID `[1,2,1,2,1]` ×4 at `0x40B43524` (bin 1 → keep).
+Every record decodes to one contiguous φ window that widens by about 10° per side per level. For
+example red is 100–115° at level 1 and 60–135° at level 5, and yellow is 140–170° at level 1 and
+100–210° at level 5. Most values fall on round angles (0, 10, 20, 25, 30 … 80°). The blue records and
+some green ones do not (e.g. 1430 = 23.4°, 860 = 54.1°). One record (cyan level 5) has an inert pair
+(A = 0, B = 300). A 12 × 30° wheel fits
+in the 20 zones (3 cuts per quadrant).
+
+Camera check (red window, predicted 80–115° at the MC input; other hues to the stock half-gain sector):
+measured per 5° bin of output φ, chroma kept 1.00 at 95–115°, dropped to 0.55 from 120° (sharp edge),
+with a gradual lower edge over 75–95°. Outside the window chroma fell to 0.4–0.6 and luma to 0.56–0.65.
+So near red the output hue is only about +5° above the MC input. Zones switch hard, without blending:
+noise near a boundary gives speckle along edges, so neighbouring sectors should not differ too much.
+Open: the shift at other hues; C/D boundaries are untested on the KP (Extract Colour uses only A/B).
+
+### A look from a file (observation, emulator; camera test pending)
+The agent can apply a `C:\KPHB\LOOK.BIN` once the firmware has built the MC parameter sets: `"KLK1"`, a
+record count, then (address, value) pairs, little endian. Only two windows are accepted (the sector table
+`0x40B9D358..0x40B9D628` and the sets `0x41056928..0x41056A78`); one bad address refuses the whole file. The
+look is RAM only: without the file the camera boots stock. A film is about 158 words (all 12 sectors in
+Sigma's 30° layout, boundaries A = 0x512 and B = 0x2ED, C = D = 0, both sets). In the emulator the MC object
+holds the data after the next shot. **On the camera the Sigma look Teal & Orange changes the JPEG**
+(warm hues about +25 % chroma, the hue distribution shifts), and the MC object the firmware fills for the shot
+holds the look. Write **both** parameter sets: a run that wrote only set 2 (the one the object is filled from)
+changed nothing, so a second consumer reads set 1. Not yet tried: the same look applied at boot, a full film
+(all 12 sectors differ), the film's tone curve.
+
 ### Recipe for a film hue table (plan)
-MCB + MCID + 12 sector matrices + the filter-state tail, written through the shadow (+0x1C8) so that
-`FUN_4032f160` commits them, for both B2Y passes of a still. Then bring the per-film MCAS sectors from the
-Sigma pack into `film2kp.py`. **Before that:** the camera test, one JPEG with the filter tail and stock
-sectors. If the tail is the switch, expect a darker, desaturated image (sector A applied everywhere).
+MCB + MCID + the filter-state tail in both static parameter sets, plus own sector matrices in
+`0x40B9D358`; the per-shot fill copies them into the MC object and `FUN_4032f160` commits them. Next:
+one camera test with a single defined hue window and an obvious own matrix, to measure where the window
+lands in the output. Then bring the per-film MCAS sectors from the Sigma pack into `film2kp.py`.
 
 ## 6. A 3D LUT stage (plan, not verified)
 
